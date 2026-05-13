@@ -1,29 +1,8 @@
 /*
    =======================================================
    ESP32 7-in-1 Soil Monitoring System
-   Secure Web Dashboard
+   Live Stream Dashboard + Security Lock
    Manufacturer @Jules ft Ali
-   =======================================================
-
-   MAX485 -> ESP32
-
-   RO  -> GPIO16
-   DI  -> GPIO17
-   DE  -> GPIO4
-   RE  -> GPIO4
-   VCC -> 5V
-   GND -> GND
-
-   =======================================================
-   SECURITY FEATURE
-   =======================================================
-
-   If power is cut 3 times,
-   on 4th boot system asks password.
-
-   Default Password:
-   1234
-
    =======================================================
 */
 
@@ -31,220 +10,117 @@
 #include <WebServer.h>
 #include <Preferences.h>
 
-HardwareSerial RS485(2);
+// ================= WIFI =================
+const char* ssid = "BAM AGRO-VET IoT";
+const char* password = "compost12";
+
 WebServer server(80);
 Preferences prefs;
 
-// ================= RS485 PINS =================
+// ================= RS485 =================
+HardwareSerial rs485(2);
+
 #define RXD2 16
 #define TXD2 17
-#define DE_RE 4
+#define RE_DE 4
 
-// ================= WIFI AP =================
-const char* ssid = "SoilMonitor";
-const char* password = "12345678";
+uint8_t slaveID = 0x01;
 
-// ================= SYSTEM SECURITY =================
-String systemPassword = "1234";
-
+// ================= SECURITY =================
+String systemPassword = "87654321";
 bool authenticated = false;
 bool lockSystem = false;
-
 int bootCount = 0;
 
-// ================= SENSOR COMMANDS =================
-const byte tempCmd[] = {0x01,0x03,0x00,0x13,0x00,0x01,0x75,0xCF};
-const byte moisCmd[] = {0x01,0x03,0x00,0x12,0x00,0x01,0x24,0x0F};
-const byte ecCmd[]   = {0x01,0x03,0x00,0x15,0x00,0x01,0x95,0xCE};
-const byte phCmd[]   = {0x01,0x03,0x00,0x06,0x00,0x01,0x64,0x0B};
-const byte nCmd[]    = {0x01,0x03,0x00,0x1E,0x00,0x01,0xE4,0x0C};
-const byte pCmd[]    = {0x01,0x03,0x00,0x1F,0x00,0x01,0xB5,0xCC};
-const byte kCmd[]    = {0x01,0x03,0x00,0x20,0x00,0x01,0x85,0xC0};
-
 // ================= SENSOR VALUES =================
-byte response[20];
+uint16_t N = 0, P = 0, K = 0, EC = 0;
+float moisture = 0, ph = 0, tempC = 0;
 
-float moisture = 0;
-float temperature = 0;
-float ph = 0;
-
-int ec = 0;
-int nitrogen = 0;
-int phosphorous = 0;
-int potassium = 0;
+// ================= TIMING =================
+unsigned long lastSensorRead = 0;
+const unsigned long SENSOR_INTERVAL = 5000;
 
 // =======================================================
-
-void setup() {
-
-  Serial.begin(115200);
-  delay(1000);
-
-  Serial.println();
-  Serial.println("SYSTEM STARTING...");
-
-  // ================= SECURITY MEMORY =================
-
-  prefs.begin("security", false);
-
-  bootCount = prefs.getInt("boots", 0);
-
-  bootCount++;
-
-  prefs.putInt("boots", bootCount);
-
-  Serial.print("BOOT COUNT: ");
-  Serial.println(bootCount);
-
-  if (bootCount >= 4) {
-    lockSystem = true;
-    Serial.println("SYSTEM LOCKED");
-  }
-
-  // ================= RS485 =================
-
-  RS485.begin(9600, SERIAL_8N1, RXD2, TXD2);
-
-  pinMode(DE_RE, OUTPUT);
-
-  digitalWrite(DE_RE, LOW);
-
-  // ================= WIFI ACCESS POINT =================
-
-  WiFi.mode(WIFI_AP);
-
-  bool result = WiFi.softAP(ssid, password);
-
-  if (result) {
-
-    Serial.println("WiFi AP STARTED");
-    Serial.print("IP ADDRESS: ");
-    Serial.println(WiFi.softAPIP());
-  }
-  else {
-
-    Serial.println("WiFi FAILED");
-  }
-
-  // ================= WEB ROUTES =================
-
-  server.on("/", handleRoot);
-
-  server.on("/data", handleData);
-
-  server.on("/login", handleLogin);
-
-  server.begin();
-
-  Serial.println("WEB SERVER STARTED");
-}
-
+// READ MODBUS REGISTER
 // =======================================================
+uint16_t readRegister(uint16_t reg) {
 
-void loop() {
+  uint8_t request[8];
+  request[0] = slaveID;
+  request[1] = 0x03;
+  request[2] = reg >> 8;
+  request[3] = reg & 0xFF;
+  request[4] = 0x00;
+  request[5] = 0x01;
 
-  server.handleClient();
-
-  // LOCK MODE
-  if (lockSystem && !authenticated) {
-    return;
-  }
-
-  moisture = readSensor(moisCmd, sizeof(moisCmd)) / 10.0;
-  delay(100);
-
-  temperature = readSensor(tempCmd, sizeof(tempCmd)) / 10.0;
-  delay(100);
-
-  ec = readSensor(ecCmd, sizeof(ecCmd));
-  delay(100);
-
-  ph = readSensor(phCmd, sizeof(phCmd)) / 10.0;
-  delay(100);
-
-  nitrogen = readSensor(nCmd, sizeof(nCmd));
-  delay(100);
-
-  phosphorous = readSensor(pCmd, sizeof(pCmd));
-  delay(100);
-
-  potassium = readSensor(kCmd, sizeof(kCmd));
-  delay(100);
-
-  Serial.println("========================");
-
-  Serial.print("Moisture: ");
-  Serial.println(moisture);
-
-  Serial.print("Temperature: ");
-  Serial.println(temperature);
-
-  Serial.print("pH: ");
-  Serial.println(ph);
-
-  Serial.print("EC: ");
-  Serial.println(ec);
-
-  Serial.print("Nitrogen: ");
-  Serial.println(nitrogen);
-
-  Serial.print("Phosphorous: ");
-  Serial.println(phosphorous);
-
-  Serial.print("Potassium: ");
-  Serial.println(potassium);
-
-  delay(1000);
-}
-
-// =======================================================
-
-uint16_t readSensor(const byte *cmd, byte len) {
-
-  while (RS485.available()) {
-    RS485.read();
-  }
-
-  // TRANSMIT MODE
-  digitalWrite(DE_RE, HIGH);
-
-  delay(2);
-
-  RS485.write(cmd, len);
-
-  RS485.flush();
-
-  // RECEIVE MODE
-  digitalWrite(DE_RE, LOW);
-
-  unsigned long start = millis();
-
-  byte index = 0;
-
-  while (millis() - start < 1000) {
-
-    if (RS485.available()) {
-
-      response[index++] = RS485.read();
-
-      if (index >= 7) {
-        break;
-      }
+  uint16_t crc = 0xFFFF;
+  for (int i = 0; i < 6; i++) {
+    crc ^= request[i];
+    for (int j = 0; j < 8; j++) {
+      if (crc & 1) crc = (crc >> 1) ^ 0xA001;
+      else crc >>= 1;
     }
   }
 
-  if (index >= 7) {
+  request[6] = crc & 0xFF;
+  request[7] = crc >> 8;
 
-    return (response[3] << 8) | response[4];
-  }
+  rs485.flush();
 
-  Serial.println("NO SENSOR RESPONSE");
+  digitalWrite(RE_DE, HIGH);
+  delay(2);
 
-  return 0;
+  rs485.write(request, 8);
+  rs485.flush();
+
+  digitalWrite(RE_DE, LOW);
+
+  uint8_t response[7];
+  int len = rs485.readBytes(response, 7);
+
+  if (len != 7) return 0;
+
+  return (response[3] << 8) | response[4];
 }
 
 // =======================================================
+// UPDATE SENSOR DATA
+// =======================================================
+void updateSensors() {
 
+  N = readRegister(0x001E);
+  P = readRegister(0x001F);
+  K = readRegister(0x0020);
+
+  moisture = readRegister(0x0012) / 10.0;
+  EC = readRegister(0x0015);
+  ph = readRegister(0x0006) / 100.0;
+  tempC = readRegister(0x0013) / 10.0;
+}
+
+// =======================================================
+// JSON API
+// =======================================================
+void handleData() {
+
+  String json = "{";
+
+  json += "\"moisture\":" + String(moisture, 1) + ",";
+  json += "\"temp\":" + String(tempC, 1) + ",";
+  json += "\"ph\":" + String(ph, 2) + ",";
+  json += "\"ec\":" + String(EC) + ",";
+  json += "\"n\":" + String(N) + ",";
+  json += "\"p\":" + String(P) + ",";
+  json += "\"k\":" + String(K);
+
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+// =======================================================
+// LOGIN API
+// =======================================================
 void handleLogin() {
 
   if (server.hasArg("password")) {
@@ -254,48 +130,24 @@ void handleLogin() {
     if (entered == systemPassword) {
 
       authenticated = true;
-
       lockSystem = false;
 
-      prefs.putInt("boots", 0);
+      // RESET BOOT COUNTER AFTER SUCCESS LOGIN
+      prefs.putInt("boot", 0);
+      bootCount = 0;
 
       server.send(200, "text/plain", "LOGIN SUCCESS");
-
-      Serial.println("AUTHORIZED ACCESS");
     }
     else {
-
       server.send(200, "text/plain", "WRONG PASSWORD");
-
-      Serial.println("WRONG PASSWORD");
     }
   }
 }
 
 // =======================================================
-
-void handleData() {
-
-  String json = "{";
-
-  json += "\"moisture\":" + String(moisture, 1) + ",";
-  json += "\"temperature\":" + String(temperature, 1) + ",";
-  json += "\"ph\":" + String(ph, 1) + ",";
-  json += "\"ec\":" + String(ec) + ",";
-  json += "\"nitrogen\":" + String(nitrogen) + ",";
-  json += "\"phosphorous\":" + String(phosphorous) + ",";
-  json += "\"potassium\":" + String(potassium);
-
-  json += "}";
-
-  server.send(200, "application/json", json);
-}
-
+// WEB UI (BIG RECTANGLE DASHBOARD)
 // =======================================================
-
 void handleRoot() {
-
-  // ================= LOCK PAGE =================
 
   if (lockSystem && !authenticated) {
 
@@ -303,18 +155,14 @@ void handleRoot() {
 
 <!DOCTYPE html>
 <html>
-
 <head>
-
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-<title>System Security</title>
+<title>System Locked</title>
 
 <style>
-
 body{
   margin:0;
-  padding:0;
   font-family:Arial;
   background:#f4fff4;
   display:flex;
@@ -325,42 +173,26 @@ body{
 
 .box{
   background:white;
-  padding:35px;
-  border-radius:20px;
+  padding:30px;
+  border-radius:15px;
   text-align:center;
-  box-shadow:0 4px 15px rgba(0,0,0,0.2);
-  width:300px;
-}
-
-h2{
-  color:#1c8c3a;
+  width:280px;
+  box-shadow:0 4px 10px rgba(0,0,0,0.2);
 }
 
 input{
+  padding:10px;
   width:90%;
-  padding:12px;
-  margin-top:15px;
-  border-radius:10px;
-  border:1px solid #ccc;
-  font-size:16px;
+  margin-top:10px;
 }
 
 button{
-  margin-top:20px;
-  padding:12px 25px;
-  border:none;
-  border-radius:10px;
+  margin-top:10px;
+  padding:10px 20px;
   background:#1c8c3a;
   color:white;
-  font-size:16px;
-  cursor:pointer;
+  border:none;
 }
-
-#msg{
-  margin-top:15px;
-  color:red;
-}
-
 </style>
 
 </head>
@@ -368,45 +200,21 @@ button{
 <body>
 
 <div class="box">
-
-<h2>System Locked</h2>
-
-<p>Enter Password</p>
-
-<input type="password" id="pass" placeholder="Password">
-
-<br>
-
+<h3>System Locked</h3>
+<input type="password" id="pass">
 <button onclick="login()">Unlock</button>
-
 <p id="msg"></p>
-
 </div>
 
 <script>
-
 function login(){
-
-let pass = document.getElementById("pass").value;
-
-fetch("/login?password=" + pass)
-
-.then(response => response.text())
-
-.then(data => {
-
-document.getElementById("msg").innerHTML = data;
-
-if(data == "LOGIN SUCCESS"){
-
-location.reload();
-
-}
-
+fetch("/login?password="+document.getElementById("pass").value)
+.then(r=>r.text())
+.then(d=>{
+document.getElementById("msg").innerHTML=d;
+if(d=="LOGIN SUCCESS") location.reload();
 });
-
 }
-
 </script>
 
 </body>
@@ -415,28 +223,23 @@ location.reload();
 )rawliteral";
 
     server.send(200, "text/html", loginPage);
-
     return;
   }
 
-  // ================= MAIN DASHBOARD =================
-
+  // MAIN DASHBOARD
   String page = R"rawliteral(
 
 <!DOCTYPE html>
 <html>
-
 <head>
-
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
-<title>Soil Monitoring Dashboard</title>
+<title>BAM AGRO-VET IoT</title>
 
 <style>
 
 body{
   margin:0;
-  padding:0;
   font-family:Arial;
   background:#f4fff4;
 }
@@ -444,144 +247,83 @@ body{
 .header{
   background:#1c8c3a;
   color:white;
-  padding:20px;
   text-align:center;
-  font-size:28px;
+  padding:18px;
+  font-size:26px;
   font-weight:bold;
 }
 
-.container{
-  display:grid;
-  grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
-  gap:20px;
-  padding:20px;
-  padding-bottom:100px;
-}
-
-.card{
+.box{
+  display:flex;
+  justify-content:space-between;
   background:white;
-  border-radius:20px;
-  padding:25px;
-  text-align:center;
-  box-shadow:0 4px 12px rgba(0,0,0,0.1);
-  border:2px solid #d8f5d8;
+  margin:12px;
+  padding:20px;
+  border-left:10px solid #1c8c3a;
+  border-radius:10px;
+  box-shadow:0 2px 8px rgba(0,0,0,0.1);
 }
 
 .label{
   font-size:20px;
-  margin-bottom:10px;
+  font-weight:bold;
   color:#1c8c3a;
 }
 
 .value{
-  font-size:34px;
+  font-size:30px;
   font-weight:bold;
 }
 
 .footer{
   position:fixed;
   bottom:0;
-  left:0;
   width:100%;
   background:#1c8c3a;
   color:white;
   text-align:center;
-  padding:14px;
-  font-size:16px;
-  font-weight:bold;
+  padding:10px;
 }
 
 </style>
-
 </head>
 
 <body>
 
-<div class="header">
-7 in 1 Soil Monitoring System
-</div>
+<div class="header">BAM AGRO-VET IoT</div>
 
-<div class="container">
-
-<div class="card">
-<div class="label">Moisture</div>
-<div class="value" id="moisture">0</div>
-</div>
-
-<div class="card">
-<div class="label">Temperature</div>
-<div class="value" id="temperature">0</div>
-</div>
-
-<div class="card">
-<div class="label">pH</div>
-<div class="value" id="ph">0</div>
-</div>
-
-<div class="card">
-<div class="label">EC</div>
-<div class="value" id="ec">0</div>
-</div>
-
-<div class="card">
-<div class="label">Nitrogen</div>
-<div class="value" id="nitrogen">0</div>
-</div>
-
-<div class="card">
-<div class="label">Phosphorous</div>
-<div class="value" id="phosphorous">0</div>
-</div>
-
-<div class="card">
-<div class="label">Potassium</div>
-<div class="value" id="potassium">0</div>
-</div>
-
-</div>
+<div class="box"><div class="label">Moisture</div><div class="value" id="m">0</div></div>
+<div class="box"><div class="label">Temperature</div><div class="value" id="t">0</div></div>
+<div class="box"><div class="label">pH</div><div class="value" id="ph">0</div></div>
+<div class="box"><div class="label">EC</div><div class="value" id="ec">0</div></div>
+<div class="box"><div class="label">N</div><div class="value" id="n">0</div></div>
+<div class="box"><div class="label">P</div><div class="value" id="p">0</div></div>
+<div class="box"><div class="label">K</div><div class="value" id="k">0</div></div>
 
 <div class="footer">
+smart compost monitoring system/
 Manufacturer @Jules ft Ali
 </div>
 
 <script>
 
-function updateData(){
+setInterval(()=>{
 
 fetch('/data')
+.then(r=>r.json())
+.then(d=>{
 
-.then(response => response.json())
-
-.then(data => {
-
-document.getElementById('moisture').innerHTML =
-data.moisture + " %";
-
-document.getElementById('temperature').innerHTML =
-data.temperature + " °C";
-
-document.getElementById('ph').innerHTML =
-data.ph;
-
-document.getElementById('ec').innerHTML =
-data.ec + " us/cm";
-
-document.getElementById('nitrogen').innerHTML =
-data.nitrogen + " mg/kg";
-
-document.getElementById('phosphorous').innerHTML =
-data.phosphorous + " mg/kg";
-
-document.getElementById('potassium').innerHTML =
-data.potassium + " mg/kg";
+document.getElementById("m").innerHTML=d.moisture+" %";
+document.getElementById("t").innerHTML=d.temp+" °C";
+document.getElementById("ph").innerHTML=d.ph;
+document.getElementById("ec").innerHTML=d.ec;
+document.getElementById("n").innerHTML=d.n;
+document.getElementById("p").innerHTML=d.p;
+document.getElementById("k").innerHTML=d.k;
 
 });
 
-}
-
-setInterval(updateData, 1000);
-
-updateData();
+},1200);
 
 </script>
 
@@ -591,4 +333,55 @@ updateData();
 )rawliteral";
 
   server.send(200, "text/html", page);
+}
+
+// =======================================================
+// SETUP
+// =======================================================
+void setup() {
+
+  Serial.begin(115200);
+
+  rs485.begin(9600, SERIAL_8N1, RXD2, TXD2);
+
+  pinMode(RE_DE, OUTPUT);
+  digitalWrite(RE_DE, LOW);
+
+  // SECURITY BOOT COUNT
+  prefs.begin("sec", false);
+
+  bootCount = prefs.getInt("boot", 0);
+  bootCount++;
+
+  prefs.putInt("boot", bootCount);
+
+  // LOCK AFTER 3 POWER CUTS
+  if (bootCount >= 3) {
+    lockSystem = true;
+  }
+
+  WiFi.softAP(ssid, password);
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.on("/login", handleLogin);
+
+  server.begin();
+}
+
+// =======================================================
+// LOOP
+// =======================================================
+void loop() {
+
+  server.handleClient();
+
+  if (lockSystem && !authenticated) return;
+
+  if (millis() - lastSensorRead > SENSOR_INTERVAL) {
+
+    updateSensors();
+
+    lastSensorRead = millis();
+  }
 }
